@@ -322,6 +322,7 @@ def test_resolve_since_accepts_presets_and_seconds():
     assert _resolve_since("15m", None) == pytest.approx(now - 900, abs=5)
     assert _resolve_since("all", None) == 0.0
     assert _resolve_since("2h", None) == pytest.approx(now - 7200, abs=5)
+    assert _resolve_since("3d", None) == pytest.approx(now - 259200, abs=5)
     assert _resolve_since("7d", None) == pytest.approx(now - 604800, abs=5)
     assert _resolve_since("120", None) == pytest.approx(now - 120, abs=5)
     assert _resolve_since(None, 12345.0) == 12345.0
@@ -608,3 +609,89 @@ def test_every_page_offers_the_style_switch(client):
     # Both modes are token blocks on the same family.
     for mode in ("light", "dark"):
         assert f'{scope}[data-theme="{mode}"] {{' in response.text, mode
+
+
+def test_wide_windows_reuse_one_read(client, monkeypatch):
+    """The past does not change: three polls of a 7-day window aggregate once."""
+    calls = {"n": 0}
+    real = Store.summary
+
+    async def counting(self, since, until=None):
+        calls["n"] += 1
+        return await real(self, since, until)
+
+    monkeypatch.setattr(Store, "summary", counting)
+    for _ in range(3):
+        assert client.get("/api/summary?window=7d").status_code == 200
+    assert calls["n"] == 1
+
+
+def test_a_stale_read_is_served_while_it_is_rebuilt(client, monkeypatch):
+    """Past the TTL the old answer comes back at once and is refreshed behind the request."""
+    import droptrace.api as api
+
+    class Clock:
+        offset = 0.0
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return time.monotonic() + self.offset
+
+    clock = Clock()
+    monkeypatch.setattr(api, "time", clock)
+    calls = {"n": 0}
+    real = Store.summary
+
+    async def counting(self, since, until=None):
+        calls["n"] += 1
+        return await real(self, since, until)
+
+    monkeypatch.setattr(Store, "summary", counting)
+    first = client.get("/api/summary?window=7d")
+    assert first.status_code == 200 and calls["n"] == 1
+
+    clock.offset = 200.0                      # past the 90 s TTL of a 7-day window, inside the stale limit
+    started = time.perf_counter()
+    second = client.get("/api/summary?window=7d")
+    assert second.status_code == 200
+    assert second.json()["counts"] == first.json()["counts"]
+    assert time.perf_counter() - started < 5
+
+    deadline = time.time() + 5
+    while calls["n"] < 2 and time.time() < deadline:   # the background rebuild
+        time.sleep(0.05)
+    assert calls["n"] == 2
+
+
+def test_short_windows_stay_fresh(client, monkeypatch):
+    """A 1-hour view must not be served minutes-old numbers: its TTL is the short one."""
+    import droptrace.api as api
+
+    class Clock:
+        offset = 0.0
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return time.monotonic() + self.offset
+
+    clock = Clock()
+    monkeypatch.setattr(api, "time", clock)
+    calls = {"n": 0}
+    real = Store.summary
+
+    async def counting(self, since, until=None):
+        calls["n"] += 1
+        return await real(self, since, until)
+
+    monkeypatch.setattr(Store, "summary", counting)
+    client.get("/api/summary?window=1h")
+    clock.offset = 7.0                        # just past the 6 s TTL
+    client.get("/api/summary?window=1h")
+    deadline = time.time() + 5
+    while calls["n"] < 2 and time.time() < deadline:
+        time.sleep(0.05)
+    assert calls["n"] == 2

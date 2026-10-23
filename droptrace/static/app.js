@@ -15,6 +15,7 @@
     series: null,
     seriesAt: 0,
     range: null,          // {since, until} set by brushing the timeline
+    windowCache: {},      // rangeQuery() -> the last summary/series/incidents read for it
     incidents: [],
     ongoing: [],
     hiddenLabels: {},
@@ -1452,6 +1453,14 @@
   // need re-downloading the whole window every 4 seconds. This keeps a
   // dashboard left open for hours from re-fetching ~90 KB four times a minute.
   const SERIES_INTERVAL_MS = 10000;
+  // The past does not change, only the newest rounds do, so a wide window has no
+  // reason to re-download its whole series every few seconds (the 7d payload is
+  // over a megabyte). The cards still follow /api/status live.
+  const WIDE_SERIES_INTERVAL_MS = { "6h": 30000, "24h": 30000, "3d": 60000, "7d": 60000, all: 60000 };
+  function seriesIntervalMs() {
+    if (status.range) return SERIES_INTERVAL_MS;
+    return WIDE_SERIES_INTERVAL_MS[status.window] || SERIES_INTERVAL_MS;
+  }
 
   async function refresh() {
     if (status.refreshing) return;
@@ -1459,7 +1468,7 @@
     try {
       const query = rangeQuery();
       const now = performance.now();
-      const wantSeries = !status.series || now - (status.seriesAt || 0) > SERIES_INTERVAL_MS;
+      const wantSeries = !status.series || now - (status.seriesAt || 0) > seriesIntervalMs();
 
       // One phase, not two: the charts do not have to wait for the cards.
       const explicit = status.wanted;
@@ -1483,6 +1492,12 @@
       if (incidents) {
         status.incidents = incidents.incidents || [];
         status.ongoing = incidents.ongoing || [];
+      }
+      if (!status.range) {
+        status.windowCache[query] = {
+          summary: status.summary, series: status.series, seriesAt: status.seriesAt,
+          incidents: status.incidents, ongoing: status.ongoing,
+        };
       }
 
       if (state.speed_progress) {
@@ -1801,6 +1816,19 @@
       if (!chip) return;
       status.window = chip.dataset.window;
       status.range = null;          // a preset replaces a brushed selection
+      const remembered = status.windowCache[rangeQuery()];
+      if (remembered) {
+        // Show what this window looked like a moment ago while the fresh read comes in.
+        status.summary = remembered.summary;
+        status.series = remembered.series;
+        status.incidents = remembered.incidents;
+        status.ongoing = remembered.ongoing;
+        renderCards();
+        renderStrip();
+        renderLatencyChart();
+        renderThroughputChart();
+        renderIncidents();
+      }
       $("strip-selection").hidden = true;
       $("btn-clear-range").hidden = true;
       document.querySelectorAll("#range-group .chip")
@@ -1809,7 +1837,7 @@
       $("btn-csv").href = `/api/export.csv?${query}`;
       $("btn-csv-incidents").href = `/api/incidents.csv?${query}`;
       status.seriesAt = 0;   // a new range must refetch the series immediately
-      status.wanted = true;
+      status.wanted = !remembered;   // nothing to show yet -> say that it is loading
       refresh();
     });
 

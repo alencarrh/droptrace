@@ -187,7 +187,7 @@ commands are needed:
 | Speed test | run a throughput test immediately |
 | Cadence panel | change probe interval, speed-test interval and run length — applied live |
 | **Targets & advanced** | change the target list, gateway/resolver toggles, DNS probe name, payload sizes, parallel streams, connect timeout, and how many failed rounds make an outage |
-| Range chips | 5m / 15m / 1h / 6h / 24h / all |
+| Range chips | 5m / 15m / 1h / 6h / 24h / 3d / 7d / all |
 | Drag the timeline | zoom to an exact period; the cards, charts and outage table all follow it |
 | Outages CSV | download the outage evidence |
 | Samples CSV | download every raw probe |
@@ -1059,11 +1059,16 @@ Three things worth knowing about what it shows:
 dashboard both re-read a window of probes on demand, so a bar appears at the top
 of the page while that is happening, with the panes dimmed and the range chips
 refusing clicks — a fast fetch never flashes it, and a slow one never looks
-frozen. The three expensive reads are also cached for six seconds, which is
-shorter than the probe cadence: without that, the dashboard's own poll re-ran a
-1.5-second aggregation every few seconds and every request queued behind it on
-the single SQLite connection, which is how switching the range became a
-ten-second wait.
+frozen. The three expensive reads are cached for a time that grows with the
+window (6 s up to an hour, 20 s for 6h, 45 s for 24h, 90 s up to 7d, 180 s for
+`all`): the past never changes, only the newest rounds do. Past that time the
+old answer is still served at once and rebuilt behind the request, and
+concurrent requests share one rebuild. Without that, the dashboard's own poll
+re-ran a multi-second aggregation every few seconds and every request queued
+behind it on the single SQLite connection — on a 7-day window the page never
+stopped loading. The browser also remembers the last read of each window, so
+switching back paints at once, and wide windows re-download their series every
+30–60 s instead of every 10.
 
 **Auto refresh** is off by default; the chips beside the window selector pick 10s,
 30s, 1m or 10m, and the choice travels in the URL (`?refresh=30s`), so a bookmark

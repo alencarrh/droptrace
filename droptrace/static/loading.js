@@ -17,7 +17,9 @@
   "use strict";
 
   const DELAY_MS = 120;
-  const SLOW_POLL_MS = 1200;
+  // A background poll can queue behind a wide-window re-scan for a few seconds; that is not worth
+  // dimming the page for. Something the user just clicked still shows after DELAY_MS.
+  const SLOW_POLL_MS = 6000;
 
   let timer = null;
   let shown = false;

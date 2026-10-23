@@ -59,6 +59,7 @@ WINDOWS: dict[str, float] = {
     "1h": 3600,
     "6h": 21600,
     "24h": 86400,
+    "3d": 259200,
     "7d": 604800,
     "all": 0,
 }
@@ -215,22 +216,85 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
     # this a wide window re-runs a 1.3s aggregation every few seconds and every
     # request queues behind it on the single SQLite connection -- which is how
     # clicking a range turned into a ten-second wait.
+    #
+    # The past does not change; only the newest rounds do. So the wider the
+    # window, the less a few seconds of new probes move any number, and the longer
+    # the same aggregation can be reused instead of re-scanning every row. A read
+    # is therefore (1) kept for a time that grows with the window, (2) served
+    # stale while it is rebuilt behind the request -- nobody waits on a re-scan
+    # that only moved the newest rounds -- and (3) built once even when several
+    # clients (browser tabs, the phone and Mac agents) ask for it at the same time.
     read_cache: dict[str, tuple[float, Any]] = {}
+    inflight: dict[str, asyncio.Task] = {}
     cache_ttl = 6.0
+    cache_generation = 0
+
+    def window_ttl(window: str | float | None, since: float | None = None) -> float:
+        """Seconds a read of this window stays fresh."""
+        if since is not None:
+            seconds = max(0.0, time.time() - float(since))
+        elif window is None:
+            seconds = WINDOWS["1h"]
+        elif isinstance(window, (int, float)):
+            seconds = float(window)
+        else:
+            key = str(window).strip().lower()
+            seconds = WINDOWS.get(key)
+            if seconds is None:
+                seconds = parse_seconds(key)
+            if seconds is None:
+                seconds = WINDOWS["1h"]
+            if seconds <= 0:                       # "all"
+                seconds = 30 * 86400
+        if seconds <= 3600:
+            return cache_ttl
+        if seconds <= 6 * 3600:
+            return 20.0
+        if seconds <= 86400:
+            return 45.0
+        if seconds <= 7 * 86400:
+            return 90.0
+        return 180.0
 
     def cache_clear() -> None:
+        nonlocal cache_generation
+        cache_generation += 1
         read_cache.clear()
 
-    async def cached(key: str, build):
-        now = time.monotonic()
+    def _build_once(key: str, build) -> asyncio.Task:
+        task = inflight.get(key)
+        if task is not None and not task.done():
+            return task
+        generation = cache_generation
+
+        async def run() -> Any:
+            try:
+                value = await build()
+                if generation == cache_generation:          # a reset in between invalidates it
+                    if len(read_cache) >= 32:
+                        read_cache.pop(min(read_cache, key=lambda k: read_cache[k][0]), None)
+                    read_cache[key] = (time.monotonic(), value)
+                return value
+            finally:
+                inflight.pop(key, None)
+
+        task = asyncio.ensure_future(run())
+        # A background rebuild nobody awaits must not die silently with an unretrieved exception.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        inflight[key] = task
+        return task
+
+    async def cached(key: str, build, ttl: float | None = None):
+        ttl = cache_ttl if ttl is None else ttl
         hit = read_cache.get(key)
-        if hit and now - hit[0] < cache_ttl:
-            return hit[1]
-        value = await build()
-        if len(read_cache) >= 32:
-            read_cache.pop(min(read_cache, key=lambda k: read_cache[k][0]), None)
-        read_cache[key] = (now, value)
-        return value
+        if hit:
+            age = time.monotonic() - hit[0]
+            if age < ttl:
+                return hit[1]
+            if age < max(ttl * 10, 120.0):
+                _build_once(key, build)                     # refresh behind the request
+                return hit[1]
+        return await _build_once(key, build)
 
     @app.get("/api/health")
     async def health() -> dict:
@@ -267,14 +331,15 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
 
     @app.get("/api/summary")
     async def summary(
-        window: str | None = Query(None, description="1m, 5m, 1h, 6h, 24h, all or seconds"),
+        window: str | None = Query(None, description="1m, 5m, 1h, 6h, 24h, 3d, 7d, all or seconds"),
         since: float | None = Query(None, description="Explicit epoch lower bound"),
         until: float | None = Query(None, description="Explicit epoch upper bound"),
     ) -> dict:
         start = _resolve_since(window, since)
         end = _resolve_until(until)
         data = await cached(
-            f"summary:{window}:{since}:{until}", lambda: store.summary(start, end)
+            f"summary:{window}:{since}:{until}", lambda: store.summary(start, end),
+            ttl=window_ttl(window, since),
         )
         data["window"] = window or "1h"
         data["until"] = end
@@ -310,7 +375,9 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
                 ],
             }
 
-        return await cached(f"series:{window}:{since}:{until}:{max_points}", build)
+        return await cached(
+            f"series:{window}:{since}:{until}:{max_points}", build, ttl=window_ttl(window, since)
+        )
 
     @app.get("/api/samples")
     async def samples(
@@ -505,7 +572,8 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
         start = _resolve_since(window, since)
         end = _resolve_until(until) or time.time()
         payload = await cached(
-            f"stats:{window}:{since}:{until}", lambda: store.stats(start, end)
+            f"stats:{window}:{since}:{until}", lambda: store.stats(start, end),
+            ttl=window_ttl(window, since),
         )
         data = build_stats(payload, start, end)
         data["window"]["label"] = window or "1h"
