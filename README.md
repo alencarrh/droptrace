@@ -1016,11 +1016,15 @@ Things worth knowing:
   compared, and they are not folded into the hourly rollups — the long-term history
   stays this machine's, so the device comparison covers the raw window (7 days by
   default).
-* **Reads are open on the LAN, writes are not.** Anyone on the network can load the
-  dashboard; anything that changes state or ingests probes needs the token, and the
-  token panel is readable only from localhost. If you would rather nobody on the
-  LAN could read it, do not pass `--bind 0.0.0.0` and run the agent from this
-  machine only.
+* **Off this machine, reading needs a token; writes need the control token.** From
+  another device open `http://<your-ip>:8777/?token=<token>` with the control token or
+  any device token. The server keeps it in an `HttpOnly` cookie and redirects to the URL
+  without it; `X-Agent-Token` / `Authorization: Bearer` also work. Without a valid token
+  every page and API answers `401` with no data. Localhost needs no token. Speed test,
+  reset and the other writes still need the **control** token (a device token only reads),
+  and the token panel (list, add, revoke) answers `403` to anyone not on localhost. The
+  agent (`/agent`, `/api/agent`) keeps using its own device token. The token is masked in
+  the access log.
 * **Docker: the local dashboard looks remote.** A published port makes every client
   arrive from the bridge gateway (`172.17.0.1`), so the "localhost is trusted" rule never
   matches and Speed test, Probe now, Pause, Apply and Reset answer `401`. Start the container

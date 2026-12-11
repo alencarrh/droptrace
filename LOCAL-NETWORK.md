@@ -16,6 +16,13 @@ Quick answer if you remember nothing else:
 > distro — including the one DropTrace is running in, so restart it afterwards
 > (`start.bat`, or `make serve`). Until then WSL is still in NAT mode.
 
+## Viewing the dashboard from another device
+
+Open `http://<windows-ip>:8777/?token=<token>` once (control token or a device token
+from the token panel on the main PC). The browser keeps it in a cookie and the URL is
+cleaned. Without a token the answer is `401`. Tokens are created and revoked only on
+the main PC (localhost).
+
 ---
 
 ## Why `--bind 0.0.0.0` alone is not enough

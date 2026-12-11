@@ -99,6 +99,134 @@ def lan_client(tmp_path):
         yield test_client
 
 
+CONTROL = "ctl-test-value"
+DEVICE = "dev-test-value"
+
+
+@pytest.fixture
+def gated(tmp_path):
+    """One app, seen from the LAN and from loopback, with a control and a device token."""
+    db_path = tmp_path / "gated.db"
+    seed(db_path)
+
+    async def _add():
+        store = Store(db_path)
+        await store.connect()
+        await store.add_agent("macbook", DEVICE)
+        await store.close()
+
+    asyncio.run(_add())
+    settings = Settings(
+        db_path=db_path, auto_start=False, enable_latency=False,
+        enable_download=False, enable_upload=False, probe_gateway=False,
+        agent_token=CONTROL,
+    )
+    store = Store(db_path)
+    app = create_app(settings, store, Sampler(settings, store))
+    with TestClient(app, client=("192.168.3.20", 51234), follow_redirects=False) as lan, \
+            TestClient(app, client=("127.0.0.1", 51234), follow_redirects=False) as local:
+        yield lan, local
+
+
+READ_PATHS = ["/", "/stats", "/api/health", "/api/config", "/api/status", "/api/summary",
+              "/api/series?window=1h", "/api/incidents", "/api/traces", "/api/failures",
+              "/api/stats", "/api/devices/live", "/api/export.csv"]
+
+
+@pytest.mark.parametrize("path", READ_PATHS)
+def test_remote_reads_need_a_token(gated, path):
+    lan, local = gated
+    assert lan.get(path).status_code == 401
+    assert lan.get(path, headers={"X-Agent-Token": "wrong"}).status_code == 401
+    assert local.get(path).status_code == 200, "localhost keeps working without a token"
+
+
+def test_remote_401_leaks_nothing(gated):
+    lan, _ = gated
+    assert len(lan.get("/api/summary").text) < 100
+    assert len(lan.get("/").text) < 200
+
+
+@pytest.mark.parametrize("token", [CONTROL, DEVICE])
+def test_remote_reads_accept_a_token_in_header_or_query(gated, token):
+    lan, _ = gated
+    assert lan.get("/api/summary", headers={"X-Agent-Token": token}).status_code == 200
+    assert lan.get("/api/summary", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert lan.get(f"/api/summary?token={token}").status_code == 200
+
+
+def test_first_visit_sets_a_cookie_and_cleans_the_url(gated):
+    lan, _ = gated
+    response = lan.get(f"/stats?token={DEVICE}&window=7d")
+    assert response.status_code == 303
+    assert response.headers["location"] == "/stats?window=7d"
+    assert "token" not in response.headers["location"]
+    cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=lax" in cookie
+    # The cookie is now enough, for the page and for its API calls.
+    assert lan.get("/stats").status_code == 200
+    assert lan.get("/api/stats").status_code == 200
+
+
+def test_an_invalid_token_gets_no_cookie_and_no_data(gated):
+    lan, _ = gated
+    response = lan.get("/?token=nope")
+    assert response.status_code == 401
+    assert "set-cookie" not in response.headers
+    assert lan.get("/api/summary").status_code == 401
+
+
+def test_a_revoked_device_stops_reading(gated):
+    lan, local = gated
+    assert lan.get(f"/api/summary?token={DEVICE}").status_code == 200
+    assert local.delete("/api/agent/devices/macbook").status_code == 200
+    assert lan.get(f"/api/summary?token={DEVICE}").status_code == 401
+
+
+def test_tokens_stay_local_even_with_a_valid_token(gated):
+    lan, local = gated
+    for token in (CONTROL, DEVICE):
+        h = {"X-Agent-Token": token}
+        assert lan.get("/api/agent/info", headers=h).status_code == 403
+        assert lan.post("/api/agent/devices", json={"source": "x"}, headers=h).status_code == 403
+        assert lan.delete("/api/agent/devices/macbook", headers=h).status_code == 403
+    assert local.get("/api/agent/info").status_code == 200
+    assert CONTROL not in lan.get("/api/config", headers={"X-Agent-Token": CONTROL}).text
+    assert DEVICE not in lan.get("/api/config", headers={"X-Agent-Token": CONTROL}).text
+
+
+def test_writes_keep_needing_the_control_token(gated):
+    lan, _ = gated
+    # A device token reads, but does not control.
+    assert lan.post("/api/probe?kind=latency", headers={"X-Agent-Token": DEVICE}).status_code == 401
+    lan.cookies.set("dt_token", DEVICE)
+    assert lan.post("/api/reset?confirm=yes").status_code == 401
+    lan.cookies.set("dt_token", CONTROL)
+    assert lan.post("/api/probe?kind=latency").status_code == 200
+
+
+def test_the_agent_keeps_working_without_a_read_token(gated):
+    lan, _ = gated
+    assert lan.get("/agent").status_code == 200
+    assert lan.get(f"/api/agent/whoami?token={DEVICE}").status_code == 200
+    assert lan.get("/api/agent/targets").status_code == 200
+    body = {"probes": [{"target": "cloudflare", "ok": True, "probe_ms": 12.0}]}
+    assert lan.post("/api/agent", json=body, headers={"X-Agent-Token": DEVICE}).status_code == 200
+    assert lan.post("/api/agent", json=body).status_code == 401
+
+
+def test_the_access_log_hides_the_token():
+    import logging
+
+    from droptrace.api import RedactTokenFilter
+
+    record = logging.LogRecord("uvicorn.access", 20, "", 0, '%s - "%s %s HTTP/%s" %d',
+                               ("1.2.3.4:5", "GET", "/stats?token=abc123&w=1", "1.1", 303), None)
+    RedactTokenFilter().filter(record)
+    assert "abc123" not in record.getMessage()
+    assert "w=1" in record.getMessage()
+
+
 def make_docker_client(tmp_path, *, trust: bool, host: str):
     """The app as Docker shows it: every peer is the bridge gateway, never loopback."""
     db_path = tmp_path / "docker.db"
@@ -444,17 +572,17 @@ def test_a_lan_client_cannot_trace(lan_client):
     """Tracing runs a process on the host; the LAN does not get to ask for it."""
     response = lan_client.post("/api/trace")
     assert response.status_code in (401, 403), response.text
-    assert lan_client.get("/api/traces").status_code == 200, "reading stays open"
+    assert lan_client.get("/api/traces").status_code == 401, "reading needs a token off this machine"
 
 
 # --------------------------------------------------------- remote vantage points
 def test_a_lan_client_cannot_reset_or_start_tests(lan_client):
-    """Reads are open by choice; anything that changes state is not.
+    """Reads need a token off this machine; anything that changes state needs the control one.
 
     Anyone on the network being able to wipe the record or start a speed test
     would make the evidence worthless -- and cost data.
     """
-    assert lan_client.get("/api/health").status_code == 200
+    assert lan_client.get("/api/health").status_code == 401
     for path in ("/api/reset?confirm=yes", "/api/control/start", "/api/control/stop", "/api/probe"):
         assert lan_client.post(path).status_code == 401, path
     assert lan_client.post("/api/control/config", json={"latency_interval": 1}).status_code == 401

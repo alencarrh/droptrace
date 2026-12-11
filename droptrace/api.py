@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import Settings, parse_seconds
@@ -117,11 +117,114 @@ async def _guard(request: Request, store: Store, settings: Settings) -> None:
     supplied = (
         request.headers.get("x-agent-token")
         or request.query_params.get("token")
+        or request.cookies.get(TOKEN_COOKIE)
         or ""
     )
     expected = await _agent_token(store, settings)
     if not expected or not secrets.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="agent token required")
+
+
+# ------------------------------------------------------- remote read access
+# A browser that is not on this machine may read the dashboard only with a valid
+# token: the control token, or the token of a device added from the token panel.
+# The first visit carries it as ``?token=``; it is then kept in a cookie and the
+# URL is cleaned, so it is not left in the address bar, history or generated links.
+TOKEN_COOKIE = "dt_token"
+COOKIE_MAX_AGE = 365 * 86400
+
+# Reachable without a read token. The agent endpoints carry their own device
+# token; the token panel answers 403 for anyone who is not on this machine; the
+# static assets hold no data.
+_OPEN_PATHS = {
+    "/agent", "/favicon.svg", "/api/agent", "/api/agent/whoami", "/api/agent/targets",
+    "/api/agent/info", "/api/agent/devices",
+}
+_OPEN_PREFIXES = ("/static/", "/api/agent/devices/")
+_TOKEN_IN_LOG = re.compile(r"([?&]token=)[^&\s\"']*")
+
+
+class RedactTokenFilter:
+    """Keep ``?token=`` values out of the access log."""
+
+    def filter(self, record) -> bool:  # type: ignore[no-untyped-def]
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _TOKEN_IN_LOG.sub(r"\1***", a) if isinstance(a, str) else a for a in record.args
+            )
+        return True
+
+
+def _install_log_filter() -> None:
+    import logging
+
+    logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, RedactTokenFilter) for f in logger.filters):
+        logger.addFilter(RedactTokenFilter())
+
+
+class RemoteReadGate:
+    """ASGI middleware: outside this machine, every read needs a valid token."""
+
+    def __init__(self, app, settings: Settings, store: Store) -> None:  # type: ignore[no-untyped-def]
+        self.app = app
+        self.settings = settings
+        self.store = store
+
+    async def _valid(self, token: str) -> bool:
+        if not token:
+            return False
+        expected = await _agent_token(self.store, self.settings)
+        if expected and secrets.compare_digest(token, expected):
+            return True
+        return await self.store.agent_by_token(token) is not None
+
+    async def __call__(self, scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request = Request(scope)
+        path = request.url.path
+        if (
+            _is_loopback(request)
+            or (self.settings.trust_local_host and _addressed_to_localhost(request))
+            or path in _OPEN_PATHS
+            or path.startswith(_OPEN_PREFIXES)
+        ):
+            return await self.app(scope, receive, send)
+
+        auth = request.headers.get("authorization") or ""
+        candidates = [
+            ("header", request.headers.get("x-agent-token") or ""),
+            ("header", auth[7:].strip() if auth.lower().startswith("bearer ") else ""),
+            ("query", request.query_params.get("token") or ""),
+            ("cookie", request.cookies.get(TOKEN_COOKIE) or ""),
+        ]
+        for origin, token in candidates:
+            if not await self._valid(token):
+                continue
+            is_page = not path.startswith("/api/")
+            if origin == "query" and is_page and request.method == "GET":
+                rest = [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
+                from urllib.parse import urlencode
+
+                location = path + (f"?{urlencode(rest)}" if rest else "")
+                response = PlainTextResponse("", status_code=303, headers={"Location": location})
+                response.set_cookie(
+                    TOKEN_COOKIE, token, max_age=COOKIE_MAX_AGE, httponly=True,
+                    samesite="lax", path="/",
+                )
+                response.headers["Cache-Control"] = "no-store"
+                return await response(scope, receive, send)
+            return await self.app(scope, receive, send)
+
+        if path.startswith("/api/"):
+            response = JSONResponse({"detail": "token required"}, status_code=401)
+        else:
+            response = PlainTextResponse(
+                "401 - token required. Open this page with ?token=<token>.", status_code=401
+            )
+        response.headers["Cache-Control"] = "no-store"
+        return await response(scope, receive, send)
 
 
 def _resolve_since(window: str | float | None, since: float | None) -> float:
@@ -177,6 +280,8 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
     app.state.settings = settings
     app.state.store = store
     app.state.sampler = sampler
+    app.add_middleware(RemoteReadGate, settings=settings, store=store)
+    _install_log_filter()
 
     if STATIC_DIR.is_dir():
         app.mount("/static", RevalidatingStaticFiles(directory=STATIC_DIR), name="static")
@@ -307,8 +412,10 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
 
     @app.get("/api/config")
     async def config() -> dict:
+        shown = settings.to_dict()
+        shown.pop("agent_token", None)            # never hand the secret to a reader
         return {
-            "settings": settings.to_dict(),
+            "settings": shown,
             "windows": WINDOWS,
             "updatable": sorted(UPDATABLE),
         }
@@ -464,7 +571,9 @@ def create_app(settings: Settings, store: Store, sampler: Sampler) -> FastAPI:
         # Different knobs mean different numbers: do not keep serving the old ones.
         cache_clear()
         rejected = sorted(set(payload) - set(applied))
-        return {"applied": applied, "rejected": rejected, "settings": settings.to_dict()}
+        shown = settings.to_dict()
+        shown.pop("agent_token", None)
+        return {"applied": applied, "rejected": rejected, "settings": shown}
 
     @app.post("/api/probe")
     async def probe(request: Request, kind: str = Query("all", pattern="^(all|latency|speed)$")) -> dict:
